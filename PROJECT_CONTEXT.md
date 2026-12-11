@@ -54,11 +54,8 @@ data layer (OSMnx graph)
 - Selfish Forecast Ablation Router: Combines dynamic congestion snapshot delay d(e) = traffic.extra_delay_s(u,v,k,t_now) with true time-dependent flood forecast speed degradation and closure checks. Isolates the value of central reservation coordination vs pure information provision.
 - Common-Safe Evaluation Metric: Comparing mean evacuation time across routers with unequal survivor sets is confounded. Paired comparisons evaluate mean_evac_min_common_safe and poa_evac_common strictly over evacuees that reach safety under both compared routers.
 - Lane Defaults: Per-direction lane count parsing with highway type fallback table (`motorway/trunk: 2`, `primary: 2`, `secondary: 2`, `tertiary/residential/unclassified: 1`). Two-way roads with aggregate OSM lane tags are halved.
-- Terrain is SYNTHETIC (generated, not a real DEM). A real DEM and a
-  flood calibration against a documented Kolkata event are planned as
-  "Task 2b"; the ElevationProvider interface in src/hazard/terrain.py
-  is the swap point. Never describe the terrain as real.
-- Flood spread parameters are assumptions, not calibrated values.
+- Terrain (Task 2a vs Task 2b): Tasks 1–8 benchmarks keep `elevation_source: synthetic` (`terrain_seed: 7`) in `configs/hazard.yaml` for reproducible baseline parity. Task 2b is now implemented in `src/hazard/terrain.py` (`make_dem_provider`, `fetch_terrarium_elevations`): real USGS/NASA SRTM & NASADEM elevation (AWS Terrarium zoom 14, cached in `data/dem_elevation.json` — Tollygunge range `0.54–19.05 m`, mean `10.03 ± 2.08 m`) is available via `elevation_source: dem` and enabled by default in `scripts/build_web_demo.py`.
+- Flood spread parameters (wave speed, surge timings, demand count) are still modeled scenario assumptions, not calibrated to a specific historical rainfall gauge dataset.
 - The flood front (~0.5 m/s at default settings) is much slower than
   vehicles, so static-routing failures depend on departure delay,
   route length, flood speed and congestion. Under high demand (1000 evacuees),

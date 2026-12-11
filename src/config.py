@@ -56,6 +56,10 @@ class HazardConfig:
     ramp_min: float = 3.0
     min_speed_factor: float = 0.2
     horizon_min: float = 60.0
+    elevation_source: str = "synthetic"   # "synthetic" | "dem"
+    dem_cache_path: str = "data/dem_elevation.json"
+    dem_tile_dir: str = "data/dem_tiles"
+    dem_zoom: int = 14
 
 
 @dataclass

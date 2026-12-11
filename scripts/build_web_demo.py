@@ -79,6 +79,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="dynamic",
         help="dynamic: shifting/receding surge wave; monotonic: original benchmark flood",
     )
+    parser.add_argument(
+        "--elevation",
+        choices=["dem", "synthetic"],
+        default="dem",
+        help="dem: real SRTM/NASADEM elevation for Kolkata; synthetic: Task 2a Gaussian terrain",
+    )
     parser.add_argument("--out", default="outputs/demo/evacuation_map.html")
     parser.add_argument("--open", action="store_true", help="Open HTML file in default browser")
     return parser
@@ -114,11 +120,18 @@ def main() -> None:
         spread_speed_m_per_min=float(exp_cfg.flood_speed_m_per_min),
         seed=int(hazard_seed),
         terrain_seed=int(hazard_cfg.terrain_seed),
+        elevation_source=args.elevation,
     )
     if args.hazard_mode == "dynamic":
         hazard = DynamicFloodHazard(G, h_cfg)
     else:
         hazard = FloodHazard(G, h_cfg)
+
+    elev_vals = np.array(list(hazard.elevation.values()), dtype=np.float64)
+    print(
+        f"[web_demo] Elevation ({args.elevation}): min={elev_vals.min():.2f}m, "
+        f"max={elev_vals.max():.2f}m, mean={elev_vals.mean():.2f}m"
+    )
 
     exits, _ = build_exits(
         G=G,

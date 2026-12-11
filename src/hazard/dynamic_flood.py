@@ -19,7 +19,7 @@ import networkx as nx
 import numpy as np
 
 from src.hazard.base import HazardModel
-from src.hazard.terrain import generate_terrain
+from src.hazard.terrain import resolve_elevation
 
 if TYPE_CHECKING:
     from src.config import HazardConfig
@@ -47,9 +47,7 @@ class DynamicFloodHazard(HazardModel):
         if elevation is not None:
             self.elevation: dict[int, float] = dict(elevation)
         else:
-            self.elevation = generate_terrain(
-                G, cfg.terrain_seed, cfg.terrain_n_bumps, cfg.terrain_range_m
-            )
+            self.elevation = resolve_elevation(G, cfg)
 
         self._node_close: dict[int, float] = {}
         self._node_reopen: dict[int, float] = {}
@@ -76,35 +74,56 @@ class DynamicFloodHazard(HazardModel):
         span = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 400.0)
 
         elevs = np.array([float(self.elevation[n]) for n in nodes], dtype=np.float64)
-        e_min, e_max = float(elevs.min()), float(elevs.max())
-        e_norm = (elevs - e_min) / max(e_max - e_min, 1e-6)  # 0 = lowest pocket, 1 = highest ground
+        # Use robust 2nd-98th percentile normalization so a single extreme outlier
+        # (e.g. urban DSM rooftop/flyover spike or canal bed) does not compress
+        # all real city street elevations into a narrow middle band.
+        e_lo = float(np.percentile(elevs, 2))
+        e_hi = float(np.percentile(elevs, 98))
+        if e_hi - e_lo < 1e-6:
+            e_lo, e_hi = float(elevs.min()), float(elevs.max())
+        e_norm = np.clip((elevs - e_lo) / max(e_hi - e_lo, 1e-6), 0.0, 1.0)
 
         rng = np.random.default_rng(int(cfg.seed) + 17)
         # Mild deterministic micro-basin variation per node
         node_jitter = rng.normal(0.0, 0.045, size=len(nodes))
 
-        # Surge center drifts across the city core (never hitting all perimeter exits)
-        # Starts in SW low basin (-0.24*span, -0.22*span), shifts NE toward (+0.16*span, +0.08*span)
-        c0_x, c0_y = -0.25 * span, -0.22 * span
-        c1_x, c1_y = 0.16 * span, 0.10 * span
+        # Pick the starting corner quadrant from the lowest-elevation 10% of nodes
+        # (SW corner on real Kolkata SRTM/NASADEM terrain) and drift all the way
+        # to the opposite corner so the hazard starts at one end, grows to a
+        # compact bounded extent, and slowly shifts to the opposite end.
+        low_thresh = float(np.percentile(elevs, 10))
+        low_mask = elevs <= low_thresh
+        weights = np.maximum(low_thresh - elevs[low_mask] + 0.05, 0.05)
+        avg_low_x = float(np.average(xs[low_mask], weights=weights))
+        avg_low_y = float(np.average(ys[low_mask], weights=weights))
+        sx = -1.0 if avg_low_x <= 0.0 else 1.0
+        sy = -1.0 if avg_low_y <= 0.0 else 1.0
 
-        # Spatial radius scales gently with terrain & config speed factor
-        sigma_spatial = 0.23 * span
+        c0_x, c0_y = sx * 0.34 * span, sy * 0.30 * span
+        c1_x, c1_y = -sx * 0.34 * span, -sy * 0.30 * span
+
+        # Compact radius so the zone never swallows the whole city at once (~10-14% instantaneous)
+        sigma_spatial = 0.145 * span
         t_horizon = float(max(self._recede_end_s, cfg.horizon_min * 60.0))
         dt_sample = 5.0
         t_grid = np.arange(0.0, t_horizon + dt_sample, dt_sample, dtype=np.float64)
 
-        # Amplitude envelope: grows smoothly from 0 -> peak (~12-18 min) -> drains to 0 by recede_end_s
+        # Plateau envelope: grows smoothly over ~8 min, holds bounded size while shifting
+        # across the map, then recedes cleanly by recede_end_s.
         u_t = np.clip(t_grid / self._recede_end_s, 0.0, 1.0)
-        amp_t = np.where(t_grid <= self._recede_end_s, np.sin(math.pi * u_t) ** 1.15, 0.0)
-        # Slight asymmetric surge: faster rise, lingering drainage tail
-        shift_t = 0.5 * (1.0 - np.cos(math.pi * np.clip(t_grid / (0.88 * self._recede_end_s), 0.0, 1.0)))
+        rise = np.sin(0.5 * math.pi * np.clip(u_t / 0.22, 0.0, 1.0))
+        fall = np.sin(0.5 * math.pi * np.clip((1.0 - u_t) / 0.22, 0.0, 1.0))
+        amp_t = np.where(t_grid <= self._recede_end_s, rise * fall, 0.0)
+
+        # Hold at starting corner briefly as it forms, then glide slowly to opposite corner
+        s_u = np.clip((u_t - 0.10) / 0.78, 0.0, 1.0)
+        shift_t = s_u * s_u * (3.0 - 2.0 * s_u)
 
         cx_t = c0_x + (c1_x - c0_x) * shift_t
         cy_t = c0_y + (c1_y - c0_y) * shift_t
 
-        # Elevation threshold: low ground floods easily (0.28), high ridges resist (0.68)
-        threshold = 0.28 + 0.40 * e_norm + node_jitter
+        # Elevation threshold: low ground floods more readily (0.36), ridges resist (0.64)
+        threshold = 0.36 + 0.28 * e_norm + node_jitter
 
         # Evaluate inundation intensity I(n, t) vectorized across all nodes x time steps
         dx = xs[:, None] - cx_t[None, :]

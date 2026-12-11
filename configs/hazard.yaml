@@ -12,4 +12,8 @@ noise_sigma: 0.15
 ramp_min: 3
 min_speed_factor: 0.2
 horizon_min: 60
+elevation_source: synthetic   # "synthetic" (Task 2a benchmarks) | "dem" (Task 2b real SRTM/NASADEM)
+dem_cache_path: data/dem_elevation.json
+dem_tile_dir: data/dem_tiles
+dem_zoom: 14
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -185,7 +186,8 @@ def plot_terrain(G, hazard: FloodHazard, out_path: Path):
     ax.set_xlim(extent[0], extent[1])
     ax.set_ylim(extent[2], extent[3])
     ax.set_aspect("equal")
-    ax.set_title("Synthetic Terrain (sources = cyan stars)", color="white", fontsize=13)
+    label = "Real SRTM/NASADEM DEM" if getattr(hazard._cfg, "elevation_source", "synthetic") == "dem" else "Synthetic Terrain"
+    ax.set_title(f"{label} (sources = cyan stars)", color="white", fontsize=13)
     ax.tick_params(colors="white", labelsize=6)
     for spine in ax.spines.values():
         spine.set_visible(False)
@@ -210,6 +212,12 @@ def main() -> None:
         "--hazard-config", type=str, default="configs/hazard.yaml",
         help="Path to the hazard YAML config.",
     )
+    parser.add_argument(
+        "--elevation",
+        choices=["synthetic", "dem"],
+        default=None,
+        help="Override hazard.elevation_source ('synthetic' or 'dem').",
+    )
     args = parser.parse_args()
 
     # --- Load graph ---
@@ -218,7 +226,9 @@ def main() -> None:
 
     # --- Build hazard ---
     hazard_cfg = load_config(args.hazard_config, HazardConfig)
-    print("Building flood hazard …")
+    if args.elevation is not None:
+        hazard_cfg = replace(hazard_cfg, elevation_source=args.elevation)
+    print(f"Building flood hazard (elevation_source={hazard_cfg.elevation_source}) …")
     hazard = FloodHazard(G, hazard_cfg)
 
     # --- Print summary ---
@@ -264,9 +274,10 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print()
-    plot_snapshots(G, hazard, hazard_cfg, out_dir / "hazard_snapshots.png")
-    plot_hazard_curve(G, hazard, hazard_cfg, out_dir / "hazard_curve.png")
-    plot_terrain(G, hazard, out_dir / "terrain.png")
+    suffix = "_dem" if hazard_cfg.elevation_source == "dem" else ""
+    plot_snapshots(G, hazard, hazard_cfg, out_dir / f"hazard_snapshots{suffix}.png")
+    plot_hazard_curve(G, hazard, hazard_cfg, out_dir / f"hazard_curve{suffix}.png")
+    plot_terrain(G, hazard, out_dir / f"terrain{suffix}.png")
 
 
 if __name__ == "__main__":

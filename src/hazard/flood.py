@@ -17,7 +17,7 @@ import numpy as np
 import osmnx as ox
 
 from src.hazard.base import HazardModel
-from src.hazard.terrain import generate_terrain
+from src.hazard.terrain import resolve_elevation
 
 if TYPE_CHECKING:
     from src.config import HazardConfig
@@ -70,9 +70,7 @@ class FloodHazard(HazardModel):
         if elevation is not None:
             self.elevation: dict[int, float] = dict(elevation)
         else:
-            self.elevation = generate_terrain(
-                G, cfg.terrain_seed, cfg.terrain_n_bumps, cfg.terrain_range_m
-            )
+            self.elevation = resolve_elevation(G, cfg)
 
         # 2. Select flood sources ----------------------------------------
         rng = np.random.default_rng(cfg.seed)
