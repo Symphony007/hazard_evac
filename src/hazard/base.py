@@ -7,6 +7,7 @@ without knowing hazard internals.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 
 
@@ -49,4 +50,20 @@ class HazardModel(ABC):
         Returns a list of ``(time_s, (u, v, k))`` for every edge with a
         finite arrival time, sorted ascending by *time_s*.
         """
+
+    def edge_reopen_time(self, u: int, v: int, k: int) -> float:
+        """Seconds when edge *(u, v, k)* reopens after hazard recedes (``math.inf`` if permanent)."""
+        return math.inf
+
+    def next_closure_after(self, u: int, v: int, k: int, t: float) -> float:
+        """Next closure timestamp >= *t* (or current closure if closed at *t*; ``inf`` if clear forever after)."""
+        return self.edge_arrival_time(u, v, k)
+
+    def is_interval_safe(self, u: int, v: int, k: int, t_enter: float, t_exit: float) -> bool:
+        """Return True if edge *(u, v, k)* remains passable throughout ``[t_enter, t_exit]``."""
+        return t_exit < self.edge_arrival_time(u, v, k)
+
+    def closure_window_trap_time(self, u: int, v: int, k: int, t_enter: float, t_exit: float) -> float:
+        """Return timestamp when a vehicle traversing ``[t_enter, t_exit]`` is trapped."""
+        return self.edge_arrival_time(u, v, k)
 

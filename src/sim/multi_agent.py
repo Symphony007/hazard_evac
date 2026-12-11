@@ -20,6 +20,7 @@ Modelling Assumptions
 from __future__ import annotations
 
 import heapq
+import math
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Sequence
@@ -60,6 +61,7 @@ def simulate_population(
     exits: set[int] | Sequence[int],
     params: RoutingParams,
     traffic_cfg: Any | None = None,
+    trajectory_sink: dict[int, list[tuple[int, int, int, float, float, float, str]]] | None = None,
 ) -> PopulationResult:
     """Simulate a population of interacting evacuee agents under point-queue congestion.
 
@@ -230,9 +232,24 @@ def simulate_population(
         prev_exit = traffic_state.last_exit[edge]
         candidate_exit = max(t + tau, prev_exit + h)
 
-        # Usability check: must clear edge prior to flood arrival
-        a_e = hazard.edge_arrival_time(u_next, v_next, k_next)
-        if candidate_exit >= a_e:
+        # Usability check: must clear edge prior to active flood closure
+        if getattr(hazard, "supports_reopen", False) is True:
+            is_trapped = not hazard.is_interval_safe(u_next, v_next, k_next, t, candidate_exit)
+            a_e = (
+                hazard.closure_window_trap_time(u_next, v_next, k_next, t, candidate_exit)
+                if is_trapped
+                else math.inf
+            )
+        else:
+            a_e = hazard.edge_arrival_time(u_next, v_next, k_next)
+            is_trapped = candidate_exit >= a_e
+
+        if is_trapped:
+            if trajectory_sink is not None:
+                t_arr_end = min(t + tau, a_e)
+                trajectory_sink.setdefault(agent_id, []).append(
+                    (u_next, v_next, k_next, float(t), float(t_arr_end), float(a_e), "trapped")
+                )
             active_agents.remove(agent_id)
             agent_path_nodes[agent_id].append(v_next)
             agent_path_length[agent_id] += float(edge_data.get("length", 0.0))
@@ -259,6 +276,10 @@ def simulate_population(
 
         # Commit entry to traffic state
         actual_exit = traffic_state.enter(edge, t, tau)
+        if trajectory_sink is not None:
+            trajectory_sink.setdefault(agent_id, []).append(
+                (u_next, v_next, k_next, float(t), float(t + tau), float(actual_exit), "ok")
+            )
         queue_wait = max(0.0, actual_exit - (t + tau))
         agent_queue_delay[agent_id] += queue_wait
         agent_path_nodes[agent_id].append(v_next)

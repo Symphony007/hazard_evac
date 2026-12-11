@@ -35,7 +35,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 import traci
 import traci.constants as tc
@@ -84,6 +84,24 @@ class ReplayResults(dict):
     """Dictionary mapping agent_id -> VehicleOutcome with attached sanitizer stats."""
 
     sanitizer_stats: SanitizerStats | None = None
+
+
+@dataclass
+class ReplayStepInfo:
+    """Snapshot produced by one step of ``SumoReplaySession.step()``."""
+
+    step: int
+    t_now: float
+    departed_ids: list[str]
+    arrived_ids: list[str]
+    # List of (veh_id, agent_id, road_id, last_sub_vals_before_removal)
+    trapped_events: list[tuple[str, int, str, dict[int, Any]]]
+    # Active vehicles' subscription dicts (excluding vehicles removed this step)
+    sub_results: dict[str, dict[int, Any]]
+    all_done: bool
+    n_inserted: int
+    n_arrived: int
+    n_trapped: int
 
 
 # ---------------------------------------------------------------------------
@@ -207,8 +225,283 @@ def _parse_tripinfo(tripinfo_path: str | Path) -> dict[int, dict[str, float]]:
 
 
 # ---------------------------------------------------------------------------
-# Main replay function
+# Stepwise Replay Session & Main Replay Function
 # ---------------------------------------------------------------------------
+
+class SumoReplaySession:
+    """Step-by-step SUMO open-loop replay session with TraCI subscriptions.
+
+    Encapsulates route sanitization, route file writing, SUMO launch, per-step
+    flood closure checks, and final outcome assembly so both batch ``replay_routes``
+    and lock-step visual/GUI demos share the exact same replay engine.
+    """
+
+    def __init__(
+        self,
+        net_path: str | Path,
+        vtype_path: str | Path,
+        agents_with_routes: list[tuple[Any, list[tuple]]],
+        edge_map_g2s: dict[str, str],
+        flood_times_by_sumo_edge: dict[str, float],
+        step_length_s: float = 1.0,
+        time_to_teleport: int = -1,
+        horizon_s: int = 3600,
+        work_dir: str | Path | None = None,
+        sumo_label: str = "replay",
+        vtype_id: str = "calib_vtype",
+        sumo_binary: str = "sumo",
+        extra_sumo_args: Sequence[str] | None = None,
+        subscribe_vars: Sequence[int] | None = None,
+    ) -> None:
+        self.net_path = net_path
+        self.vtype_path = vtype_path
+        self.agents_with_routes = agents_with_routes
+        self.edge_map_g2s = edge_map_g2s
+        self.flood_times_by_sumo_edge = flood_times_by_sumo_edge
+        self.step_length_s = float(step_length_s)
+        self.time_to_teleport = int(time_to_teleport)
+        self.horizon_s = int(horizon_s)
+        self.work_dir = work_dir
+        self.sumo_label = sumo_label
+        self.vtype_id = vtype_id
+        self.sumo_binary = sumo_binary
+        self.extra_sumo_args = list(extra_sumo_args) if extra_sumo_args else []
+        self.subscribe_vars = list(subscribe_vars) if subscribe_vars else [tc.VAR_ROAD_ID]
+        if tc.VAR_ROAD_ID not in self.subscribe_vars:
+            self.subscribe_vars.insert(0, tc.VAR_ROAD_ID)
+
+        self._own_tmpdir: str | None = None
+        self.work_dir_path: Path | None = None
+        self.tripinfo_path: Path | None = None
+        self.outcomes = ReplayResults()
+        self.planned_depart: dict[int, float] = {}
+        self.written_ids: list[int] = []
+        self.conn: Any = None
+
+        self.inserted_ids: set[str] = set()
+        self.arrived_ids: set[str] = set()
+        self.trapped_ids: set[str] = set()
+        self.actual_depart_times: dict[str, float] = {}
+        self.actual_arrival_times: dict[str, float] = {}
+        self.step_count: int = 0
+        self.finished: bool = False
+        self._collected: bool = False
+
+    def prepare_and_start(self) -> Any:
+        """Sanitize routes, write XML files, and launch SUMO/SUMO-GUI via TraCI."""
+        sumo_bin = find_sumo_binary(self.sumo_binary)
+
+        if self.work_dir is None:
+            self._own_tmpdir = tempfile.mkdtemp(prefix="sumo_replay_")
+            self.work_dir_path = Path(self._own_tmpdir)
+        else:
+            self.work_dir_path = Path(self.work_dir)
+            self.work_dir_path.mkdir(parents=True, exist_ok=True)
+
+        rou_path = self.work_dir_path / f"{self.sumo_label}_routes.rou.xml"
+        self.tripinfo_path = self.work_dir_path / f"{self.sumo_label}_tripinfo.xml"
+
+        sanitized_pairs, dropped_aids, sanitizer_stats = sanitize_agent_routes(
+            net_path=self.net_path,
+            agents_with_routes=self.agents_with_routes,
+            edge_map_g2s=self.edge_map_g2s,
+        )
+
+        self.outcomes = ReplayResults()
+        self.outcomes.sanitizer_stats = sanitizer_stats
+
+        self.written_ids = write_replay_routes(
+            rou_path=rou_path,
+            agents_with_routes=sanitized_pairs,
+            edge_map_g2s=self.edge_map_g2s,
+            vtype_id=self.vtype_id,
+        )
+        written_set: set[int] = set(self.written_ids)
+
+        self.planned_depart = {
+            int(a.id): float(a.depart_time_s)
+            for a, _ in self.agents_with_routes
+        }
+
+        for aid in dropped_aids:
+            self.outcomes[aid] = VehicleOutcome(
+                agent_id=aid,
+                status="ROUTE_DROPPED",
+                planned_depart_s=self.planned_depart.get(aid),
+            )
+
+        for agent, _ in self.agents_with_routes:
+            aid = int(agent.id)
+            if aid not in written_set and aid not in self.outcomes:
+                self.outcomes[aid] = VehicleOutcome(
+                    agent_id=aid,
+                    status="NEVER_INSERTED",
+                    planned_depart_s=float(agent.depart_time_s),
+                )
+
+        sumo_cmd = [
+            sumo_bin,
+            "-n", str(Path(self.net_path).resolve()),
+            "-r", str(rou_path.resolve()),
+            "-a", str(Path(self.vtype_path).resolve()),
+            "--no-step-log", "true",
+            "--time-to-teleport", str(self.time_to_teleport),
+            "--step-length", str(self.step_length_s),
+            "--tripinfo-output", str(self.tripinfo_path.resolve()),
+            *self.extra_sumo_args,
+        ]
+
+        traci.start(sumo_cmd, label=self.sumo_label)
+        self.conn = traci.getConnection(self.sumo_label)
+        return self.conn
+
+    def step(self) -> ReplayStepInfo:
+        """Advance SUMO by one step, enforce flood closures, and return step state."""
+        if self.conn is None:
+            raise RuntimeError("Session not started; call prepare_and_start() first.")
+
+        self.conn.simulationStep()
+        t_now = float(self.conn.simulation.getTime())
+        self.step_count += 1
+
+        departed_ids = list(self.conn.simulation.getDepartedIDList())
+        for vid in departed_ids:
+            self.inserted_ids.add(vid)
+            self.actual_depart_times[vid] = t_now
+            self.conn.vehicle.subscribe(vid, self.subscribe_vars)
+
+        arrived_ids = list(self.conn.simulation.getArrivedIDList())
+        for vid in arrived_ids:
+            self.arrived_ids.add(vid)
+            self.actual_arrival_times[vid] = t_now
+
+        sub_results = self.conn.vehicle.getAllSubscriptionResults()
+        to_remove: list[str] = []
+        for vid, vals in sub_results.items():
+            if vid in self.trapped_ids or vid in self.arrived_ids:
+                continue
+            road_id: str = vals.get(tc.VAR_ROAD_ID, "")
+            if road_id.startswith(":") or not road_id:
+                continue
+            flood_t = self.flood_times_by_sumo_edge.get(road_id, float("inf"))
+            if flood_t <= t_now:
+                to_remove.append(vid)
+
+        trapped_events: list[tuple[str, int, str, dict[int, Any]]] = []
+        for vid in to_remove:
+            if vid not in sub_results:
+                continue
+            last_vals = dict(sub_results[vid])
+            road_id = last_vals.get(tc.VAR_ROAD_ID, "")
+            self.trapped_ids.add(vid)
+            try:
+                self.conn.vehicle.unsubscribe(vid)
+            except Exception:
+                pass
+            try:
+                self.conn.vehicle.remove(vid)
+            except Exception:
+                pass
+            aid = int(vid.replace("veh_", ""))
+            self.outcomes[aid] = VehicleOutcome(
+                agent_id=aid,
+                status="TRAPPED",
+                trap_time_s=t_now,
+                trap_edge_sumo_id=road_id,
+                planned_depart_s=self.planned_depart.get(aid),
+                actual_depart_s=self.actual_depart_times.get(vid),
+            )
+            trapped_events.append((vid, aid, road_id, last_vals))
+
+        removed_set = {vid for vid, _, _, _ in trapped_events}
+        active_sub = {
+            vid: vals
+            for vid, vals in sub_results.items()
+            if vid not in removed_set and vid not in self.arrived_ids and vid not in self.trapped_ids
+        }
+
+        active_in_network = self.conn.simulation.getMinExpectedNumber()
+        all_done = len(self.inserted_ids) >= len(self.written_ids) and active_in_network == 0
+        if all_done or t_now >= self.horizon_s:
+            self.finished = True
+
+        return ReplayStepInfo(
+            step=self.step_count,
+            t_now=t_now,
+            departed_ids=departed_ids,
+            arrived_ids=arrived_ids,
+            trapped_events=trapped_events,
+            sub_results=active_sub,
+            all_done=all_done,
+            n_inserted=len(self.inserted_ids),
+            n_arrived=len(self.arrived_ids),
+            n_trapped=len(self.trapped_ids),
+        )
+
+    def close_and_collect(self) -> ReplayResults:
+        """Close TraCI connection, parse tripinfo, finalize outcomes, and cleanup."""
+        if self._collected:
+            return self.outcomes
+        self._collected = True
+
+        try:
+            try:
+                if self.conn is not None:
+                    self.conn.close()
+            except Exception:
+                try:
+                    traci.getConnection(self.sumo_label).close()
+                except Exception:
+                    pass
+
+            tripinfo = _parse_tripinfo(self.tripinfo_path) if self.tripinfo_path else {}
+
+            for vid in self.arrived_ids:
+                aid = int(vid.replace("veh_", ""))
+                if aid in self.outcomes:
+                    continue
+                info = tripinfo.get(aid, {})
+                self.outcomes[aid] = VehicleOutcome(
+                    agent_id=aid,
+                    status="ARRIVED",
+                    duration_s=info.get("duration"),
+                    waiting_time_s=info.get("waitingTime"),
+                    time_loss_s=info.get("timeLoss"),
+                    depart_delay_s=info.get("departDelay"),
+                    planned_depart_s=self.planned_depart.get(aid),
+                    actual_depart_s=self.actual_depart_times.get(vid),
+                    actual_arrival_s=self.actual_arrival_times.get(vid),
+                )
+
+            for vid in self.inserted_ids:
+                aid = int(vid.replace("veh_", ""))
+                if aid not in self.outcomes:
+                    self.outcomes[aid] = VehicleOutcome(
+                        agent_id=aid,
+                        status="UNFINISHED",
+                        planned_depart_s=self.planned_depart.get(aid),
+                        actual_depart_s=self.actual_depart_times.get(vid),
+                    )
+
+            for aid in self.written_ids:
+                if aid not in self.outcomes:
+                    self.outcomes[aid] = VehicleOutcome(
+                        agent_id=aid,
+                        status="NEVER_INSERTED",
+                        planned_depart_s=self.planned_depart.get(aid),
+                    )
+
+            return self.outcomes
+        finally:
+            try:
+                traci.getConnection(self.sumo_label).close()
+            except Exception:
+                pass
+            if self._own_tmpdir is not None:
+                import shutil
+                shutil.rmtree(self._own_tmpdir, ignore_errors=True)
+                self._own_tmpdir = None
+
 
 def replay_routes(
     net_path: str | Path,
@@ -222,243 +515,66 @@ def replay_routes(
     work_dir: str | Path | None = None,
     sumo_label: str = "replay",
     vtype_id: str = "calib_vtype",
+    sumo_binary: str = "sumo",
+    extra_sumo_args: Sequence[str] | None = None,
+    subscribe_vars: Sequence[int] | None = None,
+    on_start: Callable[[SumoReplaySession], None] | None = None,
+    on_step: Callable[[SumoReplaySession, ReplayStepInfo], bool | None] | None = None,
+    on_finish: Callable[[ReplayResults], None] | None = None,
 ) -> dict[int, VehicleOutcome]:
     """Replay fixed router routes in SUMO with flood road closures.
 
     Open-Loop: routes are fixed at input; SUMO provides microscopic physics.
     Flood closure: vehicles on an edge whose flood_time <= t are removed at step t.
     Uses vehicle subscriptions + bulk getAllSubscriptionResults for efficiency.
-
-    Parameters
-    ----------
-    net_path : str or Path
-        Path to compiled SUMO net.net.xml.
-    vtype_path : str or Path
-        Path to vehicle type additional file (vtype.add.xml).
-    agents_with_routes : list of (Evacuee, route_edges)
-        Each entry is (agent, list_of_(u,v,k)_edges). Agents with empty
-        route_edges are skipped (they are pre-counted as unsafe / already-at-exit).
-    edge_map_g2s : dict
-        Graph edge "u,v,k" -> SUMO edge id mapping.
-    flood_times_by_sumo_edge : dict
-        SUMO edge id -> flood arrival time in seconds (math.inf if the edge never floods).
-    step_length_s : float
-        SUMO simulation step length in seconds.
-    time_to_teleport : int
-        SUMO --time-to-teleport value (-1 = no teleport).
-    horizon_s : int
-        Maximum simulation time in seconds.
-    work_dir : str or Path or None
-        Directory to write temp files. Uses a system temp dir if None.
-    sumo_label : str
-        TraCI connection label (must be unique per parallel run).
-    vtype_id : str
-        Vehicle type id declared in vtype_path.
-
-    Returns
-    -------
-    dict[int, VehicleOutcome]
-        Outcome per agent_id for every agent in agents_with_routes.
     """
-    sumo_bin = find_sumo_binary("sumo")
-
-    # Choose working directory
-    _own_tmpdir = None
-    if work_dir is None:
-        _own_tmpdir = tempfile.mkdtemp(prefix="sumo_replay_")
-        work_dir_path = Path(_own_tmpdir)
-    else:
-        work_dir_path = Path(work_dir)
-        work_dir_path.mkdir(parents=True, exist_ok=True)
+    session = SumoReplaySession(
+        net_path=net_path,
+        vtype_path=vtype_path,
+        agents_with_routes=agents_with_routes,
+        edge_map_g2s=edge_map_g2s,
+        flood_times_by_sumo_edge=flood_times_by_sumo_edge,
+        step_length_s=step_length_s,
+        time_to_teleport=time_to_teleport,
+        horizon_s=horizon_s,
+        work_dir=work_dir,
+        sumo_label=sumo_label,
+        vtype_id=vtype_id,
+        sumo_binary=sumo_binary,
+        extra_sumo_args=extra_sumo_args,
+        subscribe_vars=subscribe_vars,
+    )
 
     try:
-        rou_path = work_dir_path / f"{sumo_label}_routes.rou.xml"
-        tripinfo_path = work_dir_path / f"{sumo_label}_tripinfo.xml"
-
-        # Sanitize routes before writing to SUMO routes XML
-        sanitized_pairs, dropped_aids, sanitizer_stats = sanitize_agent_routes(
-            net_path=net_path,
-            agents_with_routes=agents_with_routes,
-            edge_map_g2s=edge_map_g2s,
-        )
-
-        outcomes = ReplayResults()
-        outcomes.sanitizer_stats = sanitizer_stats
-
-        # Write route file for sanitized agents
-        written_ids = write_replay_routes(
-            rou_path=rou_path,
-            agents_with_routes=sanitized_pairs,
-            edge_map_g2s=edge_map_g2s,
-            vtype_id=vtype_id,
-        )
-        written_set: set[int] = set(written_ids)
-
-        # Build planned_depart lookup
-        planned_depart: dict[int, float] = {
-            int(a.id): float(a.depart_time_s)
-            for a, _ in agents_with_routes
-        }
-
-        # Mark agents whose route was dropped by the sanitizer
-        for aid in dropped_aids:
-            outcomes[aid] = VehicleOutcome(
-                agent_id=aid,
-                status="ROUTE_DROPPED",
-                planned_depart_s=planned_depart.get(aid),
-            )
-
-        # Mark any other agents not written (e.g. empty routes) as NEVER_INSERTED
-        for agent, _ in agents_with_routes:
-            aid = int(agent.id)
-            if aid not in written_set and aid not in outcomes:
-                outcomes[aid] = VehicleOutcome(
-                    agent_id=aid,
-                    status="NEVER_INSERTED",
-                    planned_depart_s=float(agent.depart_time_s),
-                )
-
-        # Launch SUMO via TraCI
-        sumo_cmd = [
-            sumo_bin,
-            "-n", str(Path(net_path).resolve()),
-            "-r", str(rou_path.resolve()),
-            "-a", str(Path(vtype_path).resolve()),
-            "--no-step-log", "true",
-            "--time-to-teleport", str(time_to_teleport),
-            "--step-length", str(step_length_s),
-            "--tripinfo-output", str(tripinfo_path.resolve()),
-        ]
-
-        traci.start(sumo_cmd, label=sumo_label)
-        conn = traci.getConnection(sumo_label)
-
-        # Tracking state
-        inserted_ids: set[str] = set()
-        arrived_ids: set[str] = set()
-        trapped_ids: set[str] = set()
-        actual_depart_times: dict[str, float] = {}
-        actual_arrival_times: dict[str, float] = {}
-
-        # Subscription constant: we need VAR_ROAD_ID per vehicle
-        # We subscribe at insertion and read bulk results each step.
+        session.prepare_and_start()
+        if on_start is not None:
+            on_start(session)
 
         max_steps = int(horizon_s / step_length_s) + 1
-
         for _step in range(max_steps):
-            conn.simulationStep()
-            t_now = conn.simulation.getTime()
-
-            # Register newly departed vehicles
-            for vid in conn.simulation.getDepartedIDList():
-                inserted_ids.add(vid)
-                actual_depart_times[vid] = t_now
-                # Subscribe to road id for this vehicle
-                conn.vehicle.subscribe(vid, [tc.VAR_ROAD_ID])
-
-            # Register newly arrived vehicles
-            for vid in conn.simulation.getArrivedIDList():
-                arrived_ids.add(vid)
-                actual_arrival_times[vid] = t_now
-
-            # Flood closure: check all subscribed (active) vehicles in bulk
-            sub_results = conn.vehicle.getAllSubscriptionResults()
-            to_remove: list[str] = []
-            for vid, vals in sub_results.items():
-                if vid in trapped_ids or vid in arrived_ids:
-                    continue
-                road_id: str = vals.get(tc.VAR_ROAD_ID, "")
-                # Skip internal junction edges (start with ":")
-                if road_id.startswith(":") or not road_id:
-                    continue
-                flood_t = flood_times_by_sumo_edge.get(road_id, float("inf"))
-                if flood_t <= t_now:
-                    to_remove.append(vid)
-
-            for vid in to_remove:
-                if vid not in sub_results:
-                    continue
-                # Read road id before removal (already in sub_results)
-                road_id = sub_results[vid].get(tc.VAR_ROAD_ID, "")
-                trapped_ids.add(vid)
-                try:
-                    conn.vehicle.unsubscribe(vid)
-                except Exception:
-                    pass
-                try:
-                    conn.vehicle.remove(vid)
-                except Exception:
-                    pass
-                aid = int(vid.replace("veh_", ""))
-                outcomes[aid] = VehicleOutcome(
-                    agent_id=aid,
-                    status="TRAPPED",
-                    trap_time_s=t_now,
-                    trap_edge_sumo_id=road_id,
-                    planned_depart_s=planned_depart.get(aid),
-                    actual_depart_s=actual_depart_times.get(vid),
-                )
-
-            # Early termination: all inserted vehicles resolved
-            active_in_network = conn.simulation.getMinExpectedNumber()
-            if len(inserted_ids) >= len(written_ids) and active_in_network == 0:
+            step_info = session.step()
+            if on_step is not None:
+                keep_going = on_step(session, step_info)
+                if keep_going is False:
+                    break
+            if step_info.all_done:
                 break
 
-        conn.close()
-
-        # Parse tripinfo for arrived vehicles
-        tripinfo = _parse_tripinfo(tripinfo_path)
-
-        # Build outcomes for ARRIVED vehicles
-        for vid in arrived_ids:
-            aid = int(vid.replace("veh_", ""))
-            if aid in outcomes:
-                continue  # already handled (should not happen)
-            info = tripinfo.get(aid, {})
-            outcomes[aid] = VehicleOutcome(
-                agent_id=aid,
-                status="ARRIVED",
-                duration_s=info.get("duration"),
-                waiting_time_s=info.get("waitingTime"),
-                time_loss_s=info.get("timeLoss"),
-                depart_delay_s=info.get("departDelay"),
-                planned_depart_s=planned_depart.get(aid),
-                actual_depart_s=actual_depart_times.get(vid),
-                actual_arrival_s=actual_arrival_times.get(vid),
-            )
-
-        # Mark UNFINISHED vehicles (inserted but not arrived or trapped)
-        for vid in inserted_ids:
-            aid = int(vid.replace("veh_", ""))
-            if aid not in outcomes:
-                outcomes[aid] = VehicleOutcome(
-                    agent_id=aid,
-                    status="UNFINISHED",
-                    planned_depart_s=planned_depart.get(aid),
-                    actual_depart_s=actual_depart_times.get(vid),
-                )
-
-        # Mark any written_ids that were never inserted
-        for aid in written_ids:
-            if aid not in outcomes:
-                outcomes[aid] = VehicleOutcome(
-                    agent_id=aid,
-                    status="NEVER_INSERTED",
-                    planned_depart_s=planned_depart.get(aid),
-                )
-
+        outcomes = session.close_and_collect()
+        if on_finish is not None:
+            on_finish(outcomes)
         return outcomes
-
-    finally:
-        # Close TraCI connection if still open
+    except Exception:
+        # Ensure connection and temporary directories are always cleaned up on failure
         try:
             traci.getConnection(sumo_label).close()
         except Exception:
             pass
-        # Clean up owned temp directory
-        if _own_tmpdir is not None:
+        if session._own_tmpdir is not None:
             import shutil
-            shutil.rmtree(_own_tmpdir, ignore_errors=True)
+            shutil.rmtree(session._own_tmpdir, ignore_errors=True)
+            session._own_tmpdir = None
+        raise
 
 
 # ---------------------------------------------------------------------------

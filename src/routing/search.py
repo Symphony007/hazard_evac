@@ -143,7 +143,11 @@ def earliest_arrival_search(
                 tt = fft / speed_scale / sf
                 y = t_u + tt
                 x = table.earliest_exit((u, v, k), y) if table is not None else y
-                a_e = hazard.edge_arrival_time(u, v, k)
+                a_e = (
+                    hazard.next_closure_after(u, v, k, t_u)
+                    if getattr(hazard, "supports_reopen", False) is True
+                    else hazard.edge_arrival_time(u, v, k)
+                )
                 if x >= a_e - flood_safety_margin_s:
                     continue
                 t_arr = x
@@ -157,7 +161,11 @@ def earliest_arrival_search(
                 delay = extra_delay(u, v, k, t_start) if extra_delay is not None else 0.0
                 t_arr = t_u + tt + max(0.0, float(delay))
                 # Usability rule: agent must clear the edge before flood arrival
-                a_e = hazard.edge_arrival_time(u, v, k)
+                a_e = (
+                    hazard.next_closure_after(u, v, k, t_u)
+                    if getattr(hazard, "supports_reopen", False) is True
+                    else hazard.edge_arrival_time(u, v, k)
+                )
                 if t_arr >= a_e:
                     continue
 
