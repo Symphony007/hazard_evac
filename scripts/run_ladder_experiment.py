@@ -8,6 +8,7 @@ Coordinated (Offline) routing across demand levels.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -664,11 +665,11 @@ def main() -> None:
     G = get_or_build_graph(graph_cfg)
     ex_rec = next((r for r in records if r["seed_index"] == cong_cfg.example_seed_index), records[0])
     h_seed = ex_rec["hazard_seed"]
-    h_cfg = HazardConfig(
+    h_cfg = replace(
+        hazard_cfg,
         spread_speed_m_per_min=float(cong_cfg.flood_speed_m_per_min),
         seed=int(h_seed),
         terrain_seed=int(hazard_cfg.terrain_seed),
-        horizon_min=hazard_cfg.horizon_min,
     )
     hazard = FloodHazard(G, h_cfg)
     exits, _ = build_exits(

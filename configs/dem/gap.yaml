@@ -1,0 +1,8 @@
+flood_speed_m_per_min: 60
+demand_levels: [2000, 2500]
+n_seeds: 3
+base_hazard_seed: 3000
+base_scenario_seed: 4000
+heuristics: [time_dependent, selfish_forecast, coordinated_online]
+workers: 2
+output_dir: outputs/dem_benchmarks/task7

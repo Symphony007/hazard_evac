@@ -151,7 +151,11 @@ def _run_pq_and_replay_impl(
     token = f"demand{demand}_seed{seed_index}_{router_name}"
     result_path = out_dir / "raw" / f"result_{token}.json"
     routes_pkl = routes_dir / f"routes_{token}.pkl"
-    base_routes_pkl = PROJECT_ROOT / "outputs" / "task8" / "routes" / f"routes_{token}.pkl"
+    base_routes_pkl = (
+        PROJECT_ROOT / "outputs" / "task8" / "routes" / f"routes_{token}.pkl"
+        if exp_cfg.dispatch_all
+        else None
+    )
 
     if not force and result_path.exists():
         try:
@@ -196,7 +200,9 @@ def _run_pq_and_replay_impl(
 
     # --- Point-queue simulation (or reuse stored route pickle and Task 6 raw) ---
     t0 = time.perf_counter()
-    source_routes_pkl = routes_pkl if routes_pkl.exists() else (base_routes_pkl if base_routes_pkl.exists() else None)
+    source_routes_pkl = routes_pkl if routes_pkl.exists() else (
+        base_routes_pkl if (base_routes_pkl is not None and base_routes_pkl.exists()) else None
+    )
     ladder_path = task6_raw_dir / f"agents_demand{demand}_seed{seed_index}.csv" if task6_raw_dir else None
 
     loaded_from_cache = False
@@ -567,6 +573,7 @@ def aggregate_results(
     out_dir: Path,
     routers: list[str],
     demand_levels: list[int],
+    dispatch_all: bool = False,
 ) -> None:
     """Compute summary CSV, paired diffs CSV, and figures."""
     df = pd.DataFrame(records)
@@ -738,7 +745,7 @@ def aggregate_results(
 
     # Side-by-side comparison table: Normal (Task 8b) vs Dispatch-All (Task 8c)
     task8_summary_path = PROJECT_ROOT / "outputs" / "task8" / "summary.csv"
-    if task8_summary_path.exists():
+    if dispatch_all and task8_summary_path.exists():
         try:
             task8_df = pd.read_csv(task8_summary_path)
             print("\n" + "=" * 110)
@@ -880,6 +887,12 @@ def main() -> None:
         help="Dispatch infeasible agents via shortest path on SUMO net (Task 8c)",
     )
     parser.add_argument(
+        "--task6-raw-dir",
+        type=str,
+        default="outputs/task6/raw",
+        help="Optional directory with Task 6 agent CSVs for PQ safe-count cross-check.",
+    )
+    parser.add_argument(
         "--only",
         nargs=3,
         metavar=("DEMAND", "SEED", "ROUTER"),
@@ -955,7 +968,7 @@ def main() -> None:
     G = get_or_build_graph(graph_cfg)
 
     # Task6 raw for sanity check
-    task6_raw = PROJECT_ROOT / "outputs" / "task6" / "raw"
+    task6_raw = PROJECT_ROOT / args.task6_raw_dir
     task6_raw_dir = task6_raw if task6_raw.exists() else None
 
     # --- Single task run via --only ---
@@ -1005,7 +1018,13 @@ def main() -> None:
         if not records:
             print("[SUMO experiment] No results found to analyze.")
             return
-        aggregate_results(records, out_dir, exp_cfg.routers, exp_cfg.demand_levels)
+        aggregate_results(
+            records,
+            out_dir,
+            exp_cfg.routers,
+            exp_cfg.demand_levels,
+            dispatch_all=exp_cfg.dispatch_all,
+        )
         return
     else:
         demand_levels = exp_cfg.demand_levels
@@ -1074,7 +1093,13 @@ def main() -> None:
             print(f"  {rec['pq_mismatch_warning']}")
 
     if successful_results:
-        aggregate_results(successful_results, out_dir, routers, demand_levels)
+        aggregate_results(
+            successful_results,
+            out_dir,
+            routers,
+            demand_levels,
+            dispatch_all=exp_cfg.dispatch_all,
+        )
 
 
 if __name__ == "__main__":

@@ -921,6 +921,12 @@ def main() -> None:
     parser.add_argument("--coordinated-config", type=str, default="configs/coordinated.yaml")
     parser.add_argument("--exact-config", type=str, default="configs/exact_gap.yaml")
     parser.add_argument("--gap-config", type=str, default="configs/gap.yaml")
+    parser.add_argument(
+        "--task6-raw-dir",
+        type=str,
+        default="outputs/task6/raw",
+        help="Optional directory containing Task 6 agent CSVs for heuristic reuse.",
+    )
     parser.add_argument("--quick", action="store_true", help="Quick run: demand 2000, seeds 0-1.")
     parser.add_argument("--dry-run", action="store_true", help="Dry run: benchmark demand and seed.")
     parser.add_argument("--dry-run-demand", type=int, default=2500, help="Demand level for dry-run benchmark.")
@@ -952,7 +958,7 @@ def main() -> None:
 
     output_dir = PROJECT_ROOT / gap_cfg.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    task6_raw_dir = PROJECT_ROOT / "outputs" / "task6" / "raw"
+    task6_raw_dir = PROJECT_ROOT / args.task6_raw_dir
 
     # Dry-run execution
     if args.dry_run:
