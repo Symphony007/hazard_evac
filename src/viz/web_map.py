@@ -43,8 +43,8 @@ def compute_flood_grid(
     G: nx.MultiDiGraph,
     hazard: HazardModel,
     grid_size: int = 160,
-    pad_deg: float = 0.0012,
-    max_influence_deg: float = 0.0022,
+    pad_deg: float = 0.0036,
+    max_influence_deg: float = 0.0020,
 ) -> dict[str, Any]:
     """Interpolate node flood arrival times onto a regular lat/lon grid using IDW.
 
@@ -437,6 +437,23 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   button.primary:hover { background: #0369a1; }
   button.active { background: #1d4ed8; border-color: #60a5fa; }
+  button.rec-btn {
+    background: #0f172a;
+    border-color: #f43f5e;
+    color: #fda4af;
+    font-weight: 600;
+  }
+  button.rec-btn:hover { background: #881337; color: #fff; }
+  button.rec-btn.recording {
+    background: #dc2626;
+    border-color: #fca5a5;
+    color: #fff;
+    animation: recPulse 1.1s infinite;
+  }
+  @keyframes recPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55); }
+    50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+  }
   .time-display {
     font-variant-numeric: tabular-nums;
     font-weight: 700;
@@ -593,6 +610,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <option value="dot">Dots</option>
     </select>
     <button id="btnSplit" class="active" title="Toggle side-by-side vs single map">Split View</button>
+    <button id="btnRecord" class="rec-btn" title="Record playback and download video (.mp4/.webm)">Record Video</button>
     <label><input type="checkbox" id="chkFlood" checked /> Flood Zone</label>
     <label><input type="checkbox" id="chkQueue" checked /> Queue Heat</label>
     <label><input type="checkbox" id="chkExits" checked /> Exits</label>
@@ -719,13 +737,13 @@ const DEFAULT_RIGHT = __DEFAULT_RIGHT__;
 
       const tileLayers = {
         esri_gray: L.layerGroup([
-          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19 }),
-          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19 }),
+          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, crossOrigin: "anonymous" }),
+          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, crossOrigin: "anonymous" }),
         ]),
-        osm: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }),
+        osm: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, crossOrigin: "anonymous" }),
         dark: L.layerGroup([
-          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19 }),
-          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19 }),
+          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, crossOrigin: "anonymous" }),
+          L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, crossOrigin: "anonymous" }),
         ]),
       };
       let activeLayer = tileLayers.esri_gray.addTo(map);
@@ -950,7 +968,9 @@ const DEFAULT_RIGHT = __DEFAULT_RIGHT__;
         const br = ctrl.project(fGrid.lat_min, fGrid.lon_max);
         ctx.save();
         ctx.imageSmoothingEnabled = true;
+        ctx.filter = "blur(5px)";
         ctx.drawImage(floodCanvas, tl[0], tl[1], br[0] - tl[0], br[1] - tl[1]);
+        ctx.filter = "none";
         ctx.restore();
       }
 
@@ -1203,6 +1223,8 @@ const DEFAULT_RIGHT = __DEFAULT_RIGHT__;
   const btnPlay = document.getElementById("btnPlay");
   const btnRestart = document.getElementById("btnRestart");
   const btnSplit = document.getElementById("btnSplit");
+  const btnRecord = document.getElementById("btnRecord");
+  const paneLeft = document.getElementById("paneLeft");
   const speedSel = document.getElementById("speedSel");
   const basemapSel = document.getElementById("basemapSel");
   const shapeSel = document.getElementById("shapeSel");
@@ -1345,6 +1367,239 @@ const DEFAULT_RIGHT = __DEFAULT_RIGHT__;
     ctrlLeft.invalidate();
     ctrlRight.invalidate();
   });
+  function pickVideoMime() {
+    if (typeof MediaRecorder === "undefined") return null;
+    const candidates = [
+      "video/mp4;codecs=avc1.42E01E",
+      "video/mp4;codecs=h264",
+      "video/mp4",
+      "video/webm;codecs=vp9",
+      "video/webm;codecs=vp8",
+      "video/webm",
+    ];
+    for (const m of candidates) {
+      if (MediaRecorder.isTypeSupported(m)) return m;
+    }
+    return "";
+  }
+
+  let recState = null;
+
+  function drawHudOnCanvas(ctx, x, y, routerName, st) {
+    const w = 236, h = 138;
+    ctx.save();
+    ctx.fillStyle = "rgba(15, 23, 42, 0.90)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, 8);
+    else ctx.rect(x, y, w, h);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "bold 13px Inter, Segoe UI, sans-serif";
+    ctx.fillText(routerName, x + 12, y + 21);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.beginPath();
+    ctx.moveTo(x + 10, y + 30);
+    ctx.lineTo(x + w - 10, y + 30);
+    ctx.stroke();
+
+    const rows = [
+      ["SAFE", `${st.pctSafe}% (${st.safe})`, "#34d399", "TRAPPED", `${st.pctTrapped}% (${st.trapped})`, "#f87171"],
+      ["MOVING / JAM", `${st.moving} (${st.queued})`, "#38bdf8", "MEAN QUEUE", `${st.meanWait}s`, "#e2e8f0"],
+      ["ROAD FLOODED", `${st.pctFlooded}%`, "#fbbf24", "EVACUEES", `${meta.demand}`, "#e2e8f0"],
+    ];
+    let ry = y + 46;
+    for (const [l1, v1, c1, l2, v2, c2] of rows) {
+      ctx.font = "10px Inter, Segoe UI, sans-serif";
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(l1, x + 12, ry);
+      ctx.fillText(l2, x + 124, ry);
+      ctx.font = "bold 13px Inter, Segoe UI, sans-serif";
+      ctx.fillStyle = c1;
+      ctx.fillText(v1, x + 12, ry + 15);
+      ctx.fillStyle = c2;
+      ctx.fillText(v2, x + 124, ry + 15);
+      ry += 32;
+    }
+    ctx.restore();
+  }
+
+  function drawPaneComposite(ctx, paneEl, overlayId, mapId, routerName, st, dx, dy, dw, dh, basemap) {
+    const rect = paneEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const sx = dw / rect.width;
+    const sy = dh / rect.height;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dx, dy, dw, dh);
+    ctx.clip();
+    ctx.fillStyle = basemap === "dark" ? "#0f172a" : (basemap === "vector" ? "#f8fafc" : "#eef2f6");
+    ctx.fillRect(dx, dy, dw, dh);
+
+    if (basemap !== "vector") {
+      const mapEl = document.getElementById(mapId);
+      const imgs = mapEl ? mapEl.querySelectorAll(".leaflet-tile") : [];
+      if (basemap === "dark") {
+        ctx.filter = "invert(100%) hue-rotate(180deg) brightness(92%) contrast(90%)";
+      }
+      for (const img of imgs) {
+        if (!img.complete || img.naturalWidth === 0) continue;
+        const ir = img.getBoundingClientRect();
+        if (ir.width <= 0 || ir.height <= 0) continue;
+        try {
+          ctx.drawImage(
+            img,
+            dx + (ir.left - rect.left) * sx,
+            dy + (ir.top - rect.top) * sy,
+            ir.width * sx,
+            ir.height * sy
+          );
+        } catch (_) {}
+      }
+      ctx.filter = "none";
+    }
+
+    const ov = document.getElementById(overlayId);
+    if (ov && ov.width > 0 && ov.height > 0) {
+      try {
+        ctx.drawImage(ov, dx, dy, dw, dh);
+      } catch (_) {}
+    }
+
+    if (st) {
+      drawHudOnCanvas(ctx, dx + dw - 246, dy + 10, routerName, st);
+    }
+    ctx.restore();
+  }
+
+  function renderRecordingFrame(stL, stR, basemap) {
+    if (!recState) return;
+    const { canvas, ctx, width, height, startedMs } = recState;
+    const topH = 42, chartH = 96, mapH = Math.max(200, height - topH - chartH);
+
+    // Header bar
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(0, 0, width, topH);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 14px Inter, Segoe UI, sans-serif";
+    ctx.fillText(`Kolkata Flood Evacuation  (${meta.demand} evacuees | Seed ${meta.seed_index} | Flood ${meta.flood_speed_m_per_min.toFixed(0)} m/min)`, 14, 26);
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "bold 15px Inter, Segoe UI, sans-serif";
+    ctx.fillText(`Sim Time: ${fmtTime(tSim)}   (${speedSel.value}x)`, width - 210, 26);
+
+    // Map panes
+    if (splitMode) {
+      const halfW = Math.floor(width / 2);
+      drawPaneComposite(ctx, paneLeft, "canvasLeft", "mapLeft", selLeft.value, stL, 0, topH, halfW, mapH, basemap);
+      drawPaneComposite(ctx, paneRight, "canvasRight", "mapRight", selRight.value, stR, halfW, topH, width - halfW, mapH, basemap);
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(halfW - 1, topH, 2, mapH);
+    } else {
+      drawPaneComposite(ctx, paneLeft, "canvasLeft", "mapLeft", selLeft.value, stL, 0, topH, width, mapH, basemap);
+    }
+
+    // Bottom live chart
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(0, topH + mapH, width, chartH);
+    ctx.strokeStyle = "#334155";
+    ctx.beginPath();
+    ctx.moveTo(0, topH + mapH);
+    ctx.lineTo(width, topH + mapH);
+    ctx.stroke();
+    try {
+      ctx.drawImage(chartCanvas, 180, topH + mapH + 4, width - 196, chartH - 8);
+    } catch (_) {}
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "bold 12px Inter, Segoe UI, sans-serif";
+    ctx.fillText("Live Evacuation Progress", 14, topH + mapH + 26);
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "11px Inter, Segoe UI, sans-serif";
+    ctx.fillText(`Left: ${selLeft.value}`, 14, topH + mapH + 48);
+    if (splitMode) {
+      ctx.fillStyle = "#34d399";
+      ctx.fillText(`Right: ${selRight.value}`, 14, topH + mapH + 66);
+    }
+
+    const recSec = Math.floor((performance.now() - startedMs) / 1000);
+    btnRecord.textContent = `Stop & Save (${Math.floor(recSec / 60)}:${String(recSec % 60).padStart(2, "0")})`;
+  }
+
+  function stopRecording() {
+    if (!recState) return;
+    const state = recState;
+    recState = null;
+    btnRecord.classList.remove("recording");
+    btnRecord.textContent = "Record Video";
+    try {
+      if (state.recorder && state.recorder.state !== "inactive") {
+        state.recorder.stop();
+      }
+    } catch (_) {}
+  }
+
+  function startRecording() {
+    const mime = pickVideoMime();
+    const recCanvas = document.createElement("canvas");
+    if (typeof recCanvas.captureStream !== "function" || mime === null) {
+      alert("This browser does not support in-page Canvas MediaRecorder capture. Please open in Chrome or Edge.");
+      return;
+    }
+
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const scale = Math.min(1.0, 1600.0 / Math.max(1, vw));
+    recCanvas.width = Math.max(640, Math.round(vw * scale / 2) * 2);
+    recCanvas.height = Math.max(360, Math.round(vh * scale / 2) * 2);
+
+    const stream = recCanvas.captureStream(30);
+    const opts = mime ? { mimeType: mime, videoBitsPerSecond: 5_000_000 } : { videoBitsPerSecond: 5_000_000 };
+    const recorder = new MediaRecorder(stream, opts);
+    const chunks = [];
+    recorder.ondataavailable = e => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+    recorder.onstop = () => {
+      const actualMime = recorder.mimeType || mime || "video/webm";
+      const ext = actualMime.includes("mp4") ? "mp4" : "webm";
+      const blob = new Blob(chunks, { type: actualMime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const rName = splitMode ? `${selLeft.value}_vs_${selRight.value}` : selLeft.value;
+      a.download = `kolkata_evac_d${meta.demand}_s${meta.seed_index}_${rName}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+
+    if (tSim >= meta.horizon_s - 1.0) {
+      tSim = 0;
+    }
+    playing = true;
+    btnPlay.textContent = "Pause";
+
+    recState = {
+      canvas: recCanvas,
+      ctx: recCanvas.getContext("2d"),
+      width: recCanvas.width,
+      height: recCanvas.height,
+      recorder,
+      startedMs: performance.now(),
+    };
+    btnRecord.classList.add("recording");
+    recorder.start(500);
+  }
+
+  btnRecord.addEventListener("click", () => {
+    if (recState) stopRecording();
+    else startRecording();
+  });
+
   window.addEventListener("keydown", e => {
     if (e.code === "Space" && e.target.tagName !== "SELECT") {
       e.preventDefault();
@@ -1379,11 +1634,18 @@ const DEFAULT_RIGHT = __DEFAULT_RIGHT__;
 
     const stL = renderLeft(selLeft.value, tSim, opts);
     updateHud(hudLeftEl, stL);
+    let stR = null;
     if (splitMode) {
-      const stR = renderRight(selRight.value, tSim, opts);
+      stR = renderRight(selRight.value, tSim, opts);
       updateHud(hudRightEl, stR);
     }
     drawChart(selLeft.value, selRight.value, tSim);
+    if (recState) {
+      renderRecordingFrame(stL, stR, opts.basemap);
+      if (!playing && tSim >= meta.horizon_s) {
+        stopRecording();
+      }
+    }
     requestAnimationFrame(tick);
   }
 

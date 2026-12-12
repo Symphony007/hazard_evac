@@ -136,6 +136,10 @@ def test_flood_grid_and_html_export(tmp_path: Path):
     assert "reopen_ds" in text
     assert "cartocdn" not in text
     assert "arcgisonline.com" in text
+    assert 'id="btnRecord"' in text
+    assert "captureStream" in text
+    assert "MediaRecorder" in text
+    assert 'crossOrigin: "anonymous"' in text
 
 
 def test_dynamic_flood_grows_shifts_recedes_and_reopens():
