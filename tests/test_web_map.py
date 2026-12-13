@@ -187,3 +187,56 @@ def test_dynamic_flood_grows_shifts_recedes_and_reopens():
     params = RoutingParams(vehicle_speed_scale=1.0, sf_floor=0.05)
     pop = simulate_population(G, dh, TimeDependentRouter(), agents, {24}, params)
     assert pop.agent_results[0].safe is True
+
+
+def test_build_presentation_html(tmp_path: Path):
+    from src.viz.presentation import build_presentation_html
+
+    G = _make_toy_graph()
+    hazard = _StubHazard(
+        node_times={0: 200.0, 1: 200.0, 2: math.inf},
+        edge_times={(0, 1, 0): 200.0, (1, 2, 0): 200.0},
+    )
+    agents = [
+        Evacuee(id=1, origin=0, depart_time_s=0.0),
+        Evacuee(id=2, origin=0, depart_time_s=250.0),
+    ]
+    params = RoutingParams(vehicle_speed_scale=1.0, sf_floor=0.05)
+
+    res_by_router = {}
+    for name in ("static", "coordinated_online"):
+        traj: dict[int, list[tuple]] = {}
+        pop = simulate_population(G, hazard, StaticRouter(), agents, {2}, params, trajectory_sink=traj)
+        res_by_router[name] = (pop.agent_results, traj)
+
+    payload = build_web_demo_payload(
+        G=G,
+        hazard=hazard,
+        exits=[2],
+        agents=agents,
+        results_by_router=res_by_router,
+        demand=2,
+        seed_index=0,
+    )
+    bench_html = render_web_demo_html(payload, tmp_path / "bench.html")
+    pres_html, stats = build_presentation_html(bench_html, tmp_path / "pres.html")
+    text = pres_html.read_text(encoding="utf-8")
+
+    assert pres_html.exists()
+    assert "Flood Evacuation: Tollygunge, 2,000 vehicles" in text
+    assert "Without coordination (fixed routes)" in text
+    assert "Our router" in text
+    assert "<select" not in text
+    assert 'type="checkbox"' not in text
+    assert "Flooded road" in text
+    assert "Traffic jam" in text
+    assert "Got out" in text
+    assert "Did not get out" in text
+    assert "Average wait in queue" in text
+    assert 'id="btnRecord"' in text
+    assert "captureStream" in text
+    assert "MediaRecorder" in text
+    assert 'crossOrigin: "anonymous"' in text
+    assert stats["static"]["n_safe"] == 1
+    assert stats["static"]["n_no_route"] == 1
+
